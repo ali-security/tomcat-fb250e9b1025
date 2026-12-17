@@ -17,13 +17,18 @@
 package org.apache.catalina.connector;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Enumeration;
@@ -33,6 +38,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 
+import javax.servlet.MultipartConfigElement;
 import javax.servlet.ServletException;
 import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
@@ -43,6 +49,7 @@ import org.junit.Ignore;
 import org.junit.Test;
 
 import org.apache.catalina.Context;
+import org.apache.catalina.Wrapper;
 import org.apache.catalina.authenticator.BasicAuthenticator;
 import org.apache.catalina.filters.FailedRequestFilter;
 import org.apache.catalina.startup.SimpleHttpClient;
@@ -976,6 +983,141 @@ public class TestRequest extends TomcatBaseTest {
                 throws ServletException, IOException {
             // Container will handle any errors
             req.getReader();
+        }
+    }
+
+
+    /*
+     * CVE-2025-61795. If multipart processing fails (here because the form fields exceed maxPostSize) the temporary
+     * files written for the uploaded parts must be removed immediately rather than being left for GC.
+     */
+    @Test
+    public void testMultipartTempFilesRemovedOnFailure() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        // Small enough that the form field below exceeds it once it has been written to disk
+        tomcat.getConnector().setMaxPostSize(10);
+
+        File uploadDir = new File(getTemporaryDirectory(), "multipart-cleanup");
+        Assert.assertTrue(uploadDir.mkdirs() || uploadDir.isDirectory());
+        addDeleteOnTearDown(uploadDir);
+
+        Context ctx = tomcat.addContext("", null);
+        Wrapper w = Tomcat.addServlet(ctx, "parts", new MultipartPartsServlet());
+        // No size limits enforced by the upload itself and every part is written to disk
+        w.setMultipartConfigElement(new MultipartConfigElement(uploadDir.getAbsolutePath(), -1, -1, 0));
+        ctx.addServletMappingDecoded("/", "parts");
+        tomcat.start();
+
+        HttpURLConnection conn = getConnection("http://localhost:" + getPort() + "/");
+        String boundary = "-----" + System.currentTimeMillis();
+        conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+
+        StringBuilder body = new StringBuilder();
+        body.append("--").append(boundary).append("\r\n");
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"file.txt\"\r\n");
+        body.append("Content-Type: text/plain\r\n");
+        body.append("\r\n");
+        for (int i = 0; i < 1024; i++) {
+            body.append('x');
+        }
+        body.append("\r\n");
+        body.append("--").append(boundary).append("\r\n");
+        body.append("Content-Disposition: form-data; name=\"field\"\r\n");
+        body.append("\r\n");
+        for (int i = 0; i < 100; i++) {
+            body.append('y');
+        }
+        body.append("\r\n");
+        body.append("--").append(boundary).append("--\r\n");
+
+        try (OutputStream os = conn.getOutputStream()) {
+            os.write(body.toString().getBytes(StandardCharsets.ISO_8859_1));
+        }
+
+        Assert.assertEquals(HttpServletResponse.SC_OK, conn.getResponseCode());
+        try (InputStream is = conn.getInputStream()) {
+            ByteChunk bc = new ByteChunk();
+            byte[] buf = new byte[1024];
+            int read;
+            while ((read = is.read(buf)) > 0) {
+                bc.append(buf, 0, read);
+            }
+            bc.setCharset(StandardCharsets.ISO_8859_1);
+            // Confirm that processing failed after the parts had been written
+            Assert.assertEquals("FAIL", bc.toString());
+        }
+        conn.disconnect();
+
+        String[] remaining = uploadDir.list();
+        Assert.assertNotNull(remaining);
+        Assert.assertEquals(Arrays.toString(remaining), 0, remaining.length);
+    }
+
+
+    /*
+     * CVE-2025-52520. The size of multipart form fields was accumulated in an int so a single part larger than 2GB
+     * could wrap the total and bypass maxPostSize. Sending a part that large is not practical in a unit test so the
+     * accounting used by Request.parseParts() is exercised directly with such a size.
+     */
+    @Test
+    public void testMultipartPostSizeAccountingNoOverflow() throws Exception {
+        Method addExact = Request.class.getDeclaredMethod("addExact", long.class, long.class);
+        addExact.setAccessible(true);
+
+        int maxPostSize = 2 * 1024 * 1024;
+        // A 4GB + 16 byte value for a form field named "a"
+        String name = "a";
+        long partSize = (1L << 32) + 16;
+
+        // The previous int based accounting wraps to a value below the limit
+        int wrapped = 0;
+        wrapped += name.getBytes(StandardCharsets.UTF_8).length;
+        wrapped++;
+        wrapped += partSize;
+        wrapped++;
+        Assert.assertTrue(wrapped <= maxPostSize);
+
+        // The accounting used by parseParts() must not wrap
+        long postSize = 0;
+        postSize = invokeAddExact(addExact, postSize, name.getBytes(StandardCharsets.UTF_8).length);
+        postSize = invokeAddExact(addExact, postSize, 1);
+        postSize = invokeAddExact(addExact, postSize, partSize);
+        postSize = invokeAddExact(addExact, postSize, 1);
+        Assert.assertEquals(partSize + 3, postSize);
+        Assert.assertTrue(postSize > maxPostSize);
+
+        // Overflow of the long accumulator is detected rather than wrapping
+        try {
+            invokeAddExact(addExact, Long.MAX_VALUE - 1, partSize);
+            Assert.fail("Overflow not detected");
+        } catch (InvocationTargetException ite) {
+            Assert.assertTrue(ite.getCause() instanceof ArithmeticException);
+        }
+    }
+
+
+    private static long invokeAddExact(Method addExact, long x, long y) throws Exception {
+        return ((Long) addExact.invoke(null, Long.valueOf(x), Long.valueOf(y))).longValue();
+    }
+
+
+    private static class MultipartPartsServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doPost(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            resp.setContentType("text/plain");
+            resp.setCharacterEncoding("ISO-8859-1");
+            String result;
+            try {
+                req.getParts();
+                result = "OK";
+            } catch (IllegalStateException ise) {
+                result = "FAIL";
+            }
+            resp.getWriter().print(result);
         }
     }
 }
