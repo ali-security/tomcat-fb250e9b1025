@@ -75,6 +75,55 @@ public class TestHttp2Limits extends Http2TestBase {
 
 
     @Test
+    public void testRapidResetOverheadLimits() throws Exception {
+        // HTTP/2 rapid reset: opening streams and immediately resetting them
+        // must trigger the overhead protection and close the connection.
+        http2Connect();
+        String errMsg = sm.getString("upgradeHandler.tooMuchOverhead", "\\p{XDigit}++")
+            .replace("[", "\\[");
+        String overHeadMsgRegx = "0-Goaway-\\[\\d++]-\\[11]-\\[" + errMsg + "]";
+
+        byte[] frameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(128);
+        try {
+            for (int i = 0; i < 50; i++) {
+                int streamId = 3 + i * 2;
+                buildSimpleGetRequest(frameHeader, headersPayload, null, streamId);
+                writeFrame(frameHeader, headersPayload);
+                sendRst(streamId, Http2Error.CANCEL.getCode());
+                headersPayload.clear();
+            }
+            // The ping ACK marks the point where all the frames above have
+            // been processed
+            sendPing();
+        } catch (IOException ioe) {
+            // Server closed connection before client finished writing. Treat
+            // this as a pass.
+            return;
+        }
+
+        while (true) {
+            try {
+                parser.readFrame();
+            } catch (IOException ioe) {
+                // Server closed connection before client has a chance to read
+                // the Goaway frame. Treat this as a pass.
+                return;
+            }
+            String trace = output.getTrace();
+            if (trace.startsWith("0-Goaway-")) {
+                Assert.assertTrue(trace, trace.matches(overHeadMsgRegx));
+                return;
+            }
+            if (trace.contains("0-Ping-Ack-")) {
+                Assert.fail("Connection not closed down");
+            }
+            output.clearTrace();
+        }
+    }
+
+
+    @Test
     public void testHeaderLimits1x128() throws Exception {
         // Well within limits
         doTestHeaderLimits(1, 128, FailureMode.NONE);
