@@ -1026,12 +1026,18 @@ public abstract class Http2TestBase extends TomcatBaseTest {
         private String lastStreamId = "0";
         private ConnectionSettingsRemote remoteSettings = new ConnectionSettingsRemote("-1");
         private boolean traceBody = false;
+        private volatile boolean ackSettings = true;
         private ByteBuffer bodyBuffer = null;
         private long bytesRead;
         private volatile HpackDecoder hpackDecoder = null;
 
         public void setTraceBody(boolean traceBody) {
             this.traceBody = traceBody;
+        }
+
+
+        public void setAckSettings(boolean ackSettings) {
+            this.ackSettings = ackSettings;
         }
 
 
@@ -1164,7 +1170,9 @@ public abstract class Http2TestBase extends TomcatBaseTest {
                 trace.append("0-Settings-Ack\n");
             } else {
                 trace.append("0-Settings-End\n");
-                sendSettings(0,  true);
+                if (ackSettings) {
+                    sendSettings(0,  true);
+                }
             }
         }
 

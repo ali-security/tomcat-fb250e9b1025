@@ -324,6 +324,59 @@ public class TestHttp2Section_5_1 extends Http2TestBase {
     }
 
 
+    /*
+     * CVE-2025-53506. The server's initial maxConcurrentStreams limit must be enforced even if the client never
+     * acknowledges the server's SETTINGS frame.
+     */
+    @Test
+    public void testExceedMaxActiveStreamsWithoutSettingsAck() throws Exception {
+        // http2Connect() - modified
+        enableHttp2(1);
+        configureAndStartWebApplication();
+        openClientConnection();
+        // Never ACK the server's SETTINGS frame
+        output.setAckSettings(false);
+        doHttpUpgrade();
+        sendClientPreface();
+
+        // validateHttp2InitialResponse() - modified
+        parser.readFrame();
+        parser.readFrame();
+        parser.readFrame();
+        parser.readFrame();
+        parser.readFrame();
+
+        Assert.assertEquals("0-Settings-[3]-[1]\n" +
+                "0-Settings-End\n" +
+                "0-Settings-Ack\n" +
+                "0-Ping-[0,0,0,0,0,0,0,1]\n" +
+                getSimpleResponseTrace(1)
+                , output.getTrace());
+        output.clearTrace();
+
+        sendLargeGetRequest(3);
+
+        sendSimpleGetRequest(5);
+
+        // Default connection window size is 64k-1.
+        // Initial request will have used 8k leaving 56k-1.
+        // Stream window will be 64k-1.
+        // Expecting
+        // 1 * headers
+        // 56k-1 of body (7 * ~8k)
+        // 1 * error
+        // for a total of 9 frames (could be in any order)
+        for (int i = 0; i < 9; i++) {
+            parser.readFrame();
+        }
+
+        Assert.assertTrue(output.getTrace(),
+                output.getTrace().contains("5-RST-[" +
+                        Http2Error.REFUSED_STREAM.getCode() + "]"));
+        output.clearTrace();
+    }
+
+
     @Test
     public void testErrorOnWaitingStream01() throws Exception {
         LogManager.getLogManager().getLogger("org.apache.coyote.http2").setLevel(Level.ALL);
