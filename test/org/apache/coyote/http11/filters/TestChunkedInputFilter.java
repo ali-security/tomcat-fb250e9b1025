@@ -428,6 +428,98 @@ public class TestChunkedInputFilter extends TomcatBaseTest {
         }
     }
 
+
+    @Test
+    public void testTrailerHeaderNameLineBreakThrowException() throws Exception {
+        // A line break in the trailer header name must not be accepted as part of the name
+        doTestInvalidTrailerHeader("x-trailer" + SimpleHttpClient.CRLF + "x-smuggled: Test", null, false);
+    }
+
+    @Test
+    public void testTrailerHeaderValueControlCharThrowException() throws Exception {
+        doTestInvalidTrailerHeader("x-trailer: Te\u0001st", null, false);
+    }
+
+    private void doTestInvalidTrailerHeader(String trailer, String maxTrailerSize, boolean swallowException)
+            throws Exception {
+
+        // Setup Tomcat instance
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        Tomcat.addServlet(ctx, "servlet", new SwallowBodyServlet(swallowException));
+        ctx.addServletMappingDecoded("/", "servlet");
+
+        if (maxTrailerSize != null) {
+            Assert.assertTrue(tomcat.getConnector().setProperty("maxTrailerSize", maxTrailerSize));
+        }
+
+        tomcat.start();
+
+        String[] request = new String[]{
+            "POST / HTTP/1.1" + SimpleHttpClient.CRLF +
+            "Host: localhost" + SimpleHttpClient.CRLF +
+            "Transfer-encoding: chunked" + SimpleHttpClient.CRLF +
+            "Content-Type: application/x-www-form-urlencoded" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF +
+            "3" + SimpleHttpClient.CRLF +
+            "a=0" + SimpleHttpClient.CRLF +
+            "4" + SimpleHttpClient.CRLF +
+            "&b=1" + SimpleHttpClient.CRLF +
+            "0" + SimpleHttpClient.CRLF +
+            trailer + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF +
+            // Pipelined request that must not be processed once reading the
+            // trailer of the first request has failed
+            "GET /smuggled HTTP/1.1" + SimpleHttpClient.CRLF +
+            "Host: localhost" + SimpleHttpClient.CRLF +
+            "Connection: close" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF };
+
+        TrailerClient client = new TrailerClient(tomcat.getConnector().getLocalPort());
+        client.setRequest(request);
+
+        client.connect();
+        client.processRequest();
+        // Expected to fail because of the invalid trailer header
+        Assert.assertTrue(client.getResponseLine(), client.isResponse500());
+        // The connection must be closed after the failed request so the
+        // pipelined request is never processed. The body is read until the
+        // connection is closed so a second response would appear in it.
+        Assert.assertFalse(client.getResponseBody(), client.getResponseBody().contains("HTTP/1.1 "));
+    }
+
+    private static class SwallowBodyServlet extends HttpServlet {
+        private static final long serialVersionUID = 1L;
+
+        private final boolean swallowException;
+
+        SwallowBodyServlet(boolean swallowException) {
+            this.swallowException = swallowException;
+        }
+
+        @Override
+        protected void doPost(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            resp.setContentType("text/plain");
+            PrintWriter pw = resp.getWriter();
+
+            // Read the body
+            InputStream is = req.getInputStream();
+            try {
+                while (is.read() > -1) {
+                }
+                pw.write("OK");
+            } catch (IOException ioe) {
+                if (!swallowException) {
+                    throw ioe;
+                }
+            }
+        }
+    }
+
     private static class EchoHeaderServlet extends HttpServlet {
         private static final long serialVersionUID = 1L;
 
