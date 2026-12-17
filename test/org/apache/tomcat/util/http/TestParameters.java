@@ -240,6 +240,48 @@ public class TestParameters {
 
     }
 
+    @Test
+    public void testAddParametersLimitCount() {
+        Parameters p = new Parameters();
+
+        p.setLimit(2);
+
+        p.addParameter("foo1", "value1");
+        p.addParameter("foo2", "value2");
+        Assert.assertEquals(2, p.size());
+
+        // Rejected parameters must not be counted. The count is used to
+        // calculate the remaining limit for multipart parts so a count greater
+        // than the limit would result in no limit being applied to the parts.
+        for (int i = 3; i < 6; i++) {
+            IllegalStateException e = null;
+            try {
+                p.addParameter("foo" + i, "value" + i);
+            } catch (IllegalStateException ise) {
+                e = ise;
+            }
+            Assert.assertNotNull(e);
+            Assert.assertEquals(2, p.size());
+        }
+    }
+
+    @Test
+    public void testProcessParametersLimitCount() {
+        Parameters p = new Parameters();
+        p.setCharset(StandardCharsets.UTF_8);
+        p.setLimit(2);
+
+        // More parameters than the limit
+        byte[] data = "a=1&b=2&c=3&d=4".getBytes(StandardCharsets.ISO_8859_1);
+        p.processParameters(data, 0, data.length);
+
+        Assert.assertEquals(2, p.size());
+        Assert.assertEquals("1", p.getParameter("a"));
+        Assert.assertEquals("2", p.getParameter("b"));
+        Assert.assertNull(p.getParameter("c"));
+        Assert.assertNull(p.getParameter("d"));
+    }
+
     private void validateParameters(Parameter[] parameters, Parameters p) {
         Enumeration<String> names = p.getParameterNames();
 

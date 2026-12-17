@@ -20,6 +20,13 @@ import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Filter;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -287,6 +294,73 @@ public class TestHttp2UpgradeHandler extends Http2TestBase {
         } catch (IOException ioe) {
             // Server closed connection before client has a chance to read
             // the Goaway frame. Treat this as a pass.
+        }
+    }
+
+
+    /*
+     * Unexpected (runtime) errors triggered while processing incoming frames
+     * must be handled by the upgrade handler so that the connection - and all
+     * of its streams - is cleaned up rather than the error escaping to the
+     * connector and the associated resources being leaked.
+     */
+    @Test
+    public void testUnexpectedErrorClosesConnection() throws Exception {
+        Logger handlerLogger = Logger.getLogger(Http2UpgradeHandler.class.getName());
+        Level originalLevel = handlerLogger.getLevel();
+        Filter originalFilter = handlerLogger.getFilter();
+        final AtomicInteger handledCount = new AtomicInteger();
+        handlerLogger.setLevel(Level.FINE);
+        handlerLogger.setFilter(new Filter() {
+            @Override
+            public boolean isLoggable(LogRecord record) {
+                if (record.getThrown() instanceof NumberFormatException) {
+                    handledCount.incrementAndGet();
+                }
+                return true;
+            }
+        });
+
+        try {
+            http2Connect();
+
+            // A port that passes the host validation but is too large to be
+            // parsed as an int triggers a NumberFormatException while the
+            // HPACK encoded headers are processed
+            List<Header> headers = new ArrayList<>(4);
+            headers.add(new Header(":method", "GET"));
+            headers.add(new Header(":scheme", "http"));
+            headers.add(new Header(":authority", "localhost:99999999999"));
+            headers.add(new Header(":path", "/simple"));
+
+            byte[] headersFrameHeader = new byte[9];
+            ByteBuffer headersPayload = ByteBuffer.allocate(128);
+
+            buildGetRequest(headersFrameHeader, headersPayload, null, headers, 3);
+
+            writeFrame(headersFrameHeader, headersPayload);
+
+            // The server must close the connection
+            try {
+                while (true) {
+                    parser.readFrame();
+                    String trace = output.getTrace();
+                    // Pings may be sent at any point - ignore them
+                    if (!trace.startsWith("0-Ping-")) {
+                        Assert.fail("Unexpected frame(s) received: " + trace);
+                    }
+                    output.clearTrace();
+                }
+            } catch (IOException ioe) {
+                // Expected - the server closed the connection
+            }
+
+            // The error must have been handled by the upgrade handler
+            Assert.assertTrue("Unexpected error was not handled by the HTTP/2 upgrade handler",
+                    handledCount.get() > 0);
+        } finally {
+            handlerLogger.setFilter(originalFilter);
+            handlerLogger.setLevel(originalLevel);
         }
     }
 }
