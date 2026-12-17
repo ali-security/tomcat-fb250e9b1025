@@ -430,6 +430,54 @@ public class TestChunkedInputFilter extends TomcatBaseTest {
 
 
     @Test
+    public void testTrailerHeaderNameNotTokenThrowException() throws Exception {
+        doTestTrailerHeaderNameNotToken(false);
+    }
+
+    @Test
+    public void testTrailerHeaderNameNotTokenSwallowException() throws Exception {
+        doTestTrailerHeaderNameNotToken(true);
+    }
+
+    private void doTestTrailerHeaderNameNotToken(boolean swallowException) throws Exception {
+
+        // Setup Tomcat instance
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        Tomcat.addServlet(ctx, "servlet", new SwallowBodyServlet(swallowException));
+        ctx.addServletMappingDecoded("/", "servlet");
+
+        tomcat.start();
+
+        String[] request = new String[]{
+            "POST / HTTP/1.1" + SimpleHttpClient.CRLF +
+            "Host: localhost" + SimpleHttpClient.CRLF +
+            "Transfer-encoding: chunked" + SimpleHttpClient.CRLF +
+            "Content-Type: application/x-www-form-urlencoded" + SimpleHttpClient.CRLF +
+            "Connection: close" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF +
+            "3" + SimpleHttpClient.CRLF +
+            "a=0" + SimpleHttpClient.CRLF +
+            "4" + SimpleHttpClient.CRLF +
+            "&b=1" + SimpleHttpClient.CRLF +
+            "0" + SimpleHttpClient.CRLF +
+            "x@trailer: Test" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF };
+
+        TrailerClient client = new TrailerClient(tomcat.getConnector().getLocalPort());
+        client.setRequest(request);
+
+        client.connect();
+        client.processRequest();
+        // Expected to fail because of invalid trailer header name
+        Assert.assertTrue(client.getResponseLine(), client.isResponse500());
+    }
+
+
+    @Test
     public void testTrailerHeaderNameLineBreakThrowException() throws Exception {
         // A line break in the trailer header name must not be accepted as part of the name
         doTestInvalidTrailerHeader("x-trailer" + SimpleHttpClient.CRLF + "x-smuggled: Test", null, false);
@@ -438,6 +486,17 @@ public class TestChunkedInputFilter extends TomcatBaseTest {
     @Test
     public void testTrailerHeaderValueControlCharThrowException() throws Exception {
         doTestInvalidTrailerHeader("x-trailer: Te\u0001st", null, false);
+    }
+
+    @Test
+    public void testTrailerHeaderValueControlCharSwallowException() throws Exception {
+        doTestInvalidTrailerHeader("x-trailer: Te\u0001st", null, true);
+    }
+
+    @Test
+    public void testTrailerHeaderTooLargeSwallowException() throws Exception {
+        // Trailer exceeds maxTrailerSize and the application swallows the IOException
+        doTestInvalidTrailerHeader("x-trailer: Test", "10", true);
     }
 
     private void doTestInvalidTrailerHeader(String trailer, String maxTrailerSize, boolean swallowException)
