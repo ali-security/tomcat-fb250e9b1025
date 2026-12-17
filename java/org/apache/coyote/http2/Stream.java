@@ -23,7 +23,6 @@ import java.security.AccessController;
 import java.security.PrivilegedActionException;
 import java.security.PrivilegedExceptionAction;
 import java.util.HashSet;
-import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -43,6 +42,7 @@ import org.apache.tomcat.util.buf.ByteChunk;
 import org.apache.tomcat.util.buf.MessageBytes;
 import org.apache.tomcat.util.http.MimeHeaders;
 import org.apache.tomcat.util.http.parser.Host;
+import org.apache.tomcat.util.http.parser.HttpParser;
 import org.apache.tomcat.util.net.ApplicationBufferHandler;
 import org.apache.tomcat.util.net.WriteBuffer;
 import org.apache.tomcat.util.res.StringManager;
@@ -289,9 +289,58 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
             log.debug(sm.getString("stream.header.debug", getConnectionId(), getIdAsString(), name, value));
         }
 
-        // Header names must be lower case
-        if (!name.toLowerCase(Locale.US).equals(name)) {
-            throw new HpackException(sm.getString("stream.header.case", getConnectionId(), getIdAsString(), name));
+        /*
+         * Validate field name. Field names must be tokens and must be lower case. Any violation is a stream error
+         * (rather than an HpackException which would trigger a connection error) and the remainder of the header block
+         * continues to be decoded so that the HPACK dynamic table remains in sync with the client.
+         */
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            // Skip pseudo headers
+            if (i == 0 && c == ':') {
+                continue;
+            }
+            if (!HttpParser.isToken(c) || Character.isUpperCase(c)) {
+                headerException =
+                        new StreamException(sm.getString("stream.header.name.invalidCharacter", getConnectionId(),
+                                getIdAsString(), Character.toString(c), name), Http2Error.PROTOCOL_ERROR, getIdAsInt());
+                // No need for further processing. The stream will be reset.
+                return;
+            }
+        }
+
+        // Validate field value
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (i == 0) {
+                if (!HttpParser.isFieldVChar(c)) {
+                    headerException = new StreamException(
+                            sm.getString("stream.header.value.invalidCharacter.start", getConnectionId(),
+                                    getIdAsString(), Character.toString(c), value),
+                            Http2Error.PROTOCOL_ERROR, getIdAsInt());
+                    // No need for further processing. The stream will be reset.
+                    return;
+                }
+            } else if (i == value.length() - 1) {
+                if (!HttpParser.isFieldVChar(c)) {
+                    headerException = new StreamException(
+                            sm.getString("stream.header.value.invalidCharacter.end", getConnectionId(),
+                                    getIdAsString(), Character.toString(c), value),
+                            Http2Error.PROTOCOL_ERROR, getIdAsInt());
+                    // No need for further processing. The stream will be reset.
+                    return;
+                }
+            } else {
+                if (!HttpParser.isFieldContent(c)) {
+                    headerException =
+                            new StreamException(
+                                    sm.getString("stream.header.value.invalidCharacter", getConnectionId(),
+                                            getIdAsString(), Character.toString(c), value),
+                                    Http2Error.PROTOCOL_ERROR, getIdAsInt());
+                    // No need for further processing. The stream will be reset.
+                    return;
+                }
+            }
         }
 
         if (HTTP_CONNECTION_SPECIFIC_HEADERS.contains(name)) {
@@ -449,6 +498,11 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
         } else {
             coyoteRequest.serverName().setString(value);
         }
+        // Match host name with SNI if required
+        if (!handler.getProtocol().getHttp11Protocol().checkSni(handler.getSniHostName(), coyoteRequest.serverName().getString())) {
+            throw new HpackException(sm.getString("stream.host.sni", getConnectionId(), getIdAsString(), value,
+                    handler.getSniHostName()));
+        }
     }
 
 
@@ -492,7 +546,10 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
 
 
     final boolean receivedEndOfHeaders() throws ConnectionException {
-        if (coyoteRequest.method().isNull() || coyoteRequest.scheme().isNull() || coyoteRequest.requestURI().isNull()) {
+        // Every request must provide an authority (either an :authority pseudo
+        // header or a host header) so it can be checked against SNI
+        if (coyoteRequest.method().isNull() || coyoteRequest.scheme().isNull() || coyoteRequest.requestURI().isNull() ||
+                coyoteRequest.serverName().isNull()) {
             throw new ConnectionException(sm.getString("stream.header.required", getConnectionId(), getIdAsString()),
                     Http2Error.PROTOCOL_ERROR);
         }
